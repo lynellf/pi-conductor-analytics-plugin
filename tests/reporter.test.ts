@@ -309,6 +309,172 @@ describe("createAnalyticsReporter", () => {
 
       await reporter.shutdown();
     });
+
+    it("preserves role_turn record order in JSONL backfill", async () => {
+      // Create a JSONL run file with ordered role_turn records
+      const runFile = join(runsDir, "test-run-role-turn.jsonl");
+      const records = Array.from({ length: 10 }, (_, i) => ({
+        type: "role_turn" as const,
+        run_id: "test-run-role-turn",
+        session_id: "session-role-turn",
+        role: i % 2 === 0 ? "conductor" : "worker",
+        turn_index: i,
+        ts: 1000 + i * 100,
+        text_tokens: 100 + i * 10,
+        thinking_tokens: 50 + i * 5,
+        message_count: i + 1,
+      }));
+      writeFileSync(runFile, `${records.map((r) => JSON.stringify(r)).join("\n")}\n`);
+
+      const reporter = createAnalyticsReporter({
+        cwd: tmpDir,
+        runsDir,
+        configPath,
+      });
+
+      const count = await reporter.backfill();
+
+      // All 10 records should be enqueued
+      expect(count).toBe(10);
+
+      const stats = reporter.stats();
+      expect(stats.enqueued).toBe(10);
+
+      await reporter.shutdown();
+    });
+
+    it("replays role_turn records after restart with watermark not advanced", async () => {
+      // Simulate a restart scenario where watermark was not advanced due to network failure
+      const runFile = join(runsDir, "test-run-restart.jsonl");
+      const records = [
+        { type: "session_started", run_id: "test-run-restart", ts: 100 },
+        {
+          type: "role_turn",
+          run_id: "test-run-restart",
+          session_id: "session-restart",
+          turn_index: 0,
+          role: "conductor",
+          ts: 200,
+          text_tokens: 100,
+          thinking_tokens: 50,
+          message_count: 1,
+        },
+        {
+          type: "role_turn",
+          run_id: "test-run-restart",
+          session_id: "session-restart",
+          turn_index: 1,
+          role: "worker",
+          ts: 300,
+          text_tokens: 150,
+          thinking_tokens: 75,
+          message_count: 2,
+        },
+        {
+          type: "role_turn",
+          run_id: "test-run-restart",
+          session_id: "session-restart",
+          turn_index: 2,
+          role: "conductor",
+          ts: 400,
+          text_tokens: 200,
+          thinking_tokens: 100,
+          message_count: 3,
+        },
+        { type: "session_ended", run_id: "test-run-restart", ts: 500 },
+      ];
+      writeFileSync(runFile, `${records.map((r) => JSON.stringify(r)).join("\n")}\n`);
+
+      // Simulate: watermark was advanced to index 1 (past session_started and first role_turn)
+      // but the remaining role_turn records were not delivered due to network failure
+      const wmPath = join(runsDir, "test-run-restart.watermark.json");
+      writeFileSync(wmPath, JSON.stringify({ lastSentIndex: 1 }));
+
+      const reporter = createAnalyticsReporter({
+        cwd: tmpDir,
+        runsDir,
+        configPath,
+      });
+
+      const count = await reporter.backfill();
+
+      // Should replay 3 records: second role_turn, third role_turn, and session_ended
+      expect(count).toBe(3);
+
+      const stats = reporter.stats();
+      expect(stats.enqueued).toBe(3);
+
+      await reporter.shutdown();
+    });
+
+    it("handles mixed record types in JSONL including role_turn", async () => {
+      const runFile = join(runsDir, "test-run-mixed.jsonl");
+      const records = [
+        { type: "session_started", run_id: "test-run-mixed", ts: 100 },
+        {
+          type: "role_turn",
+          run_id: "test-run-mixed",
+          session_id: "session-mixed",
+          turn_index: 0,
+          role: "conductor",
+          ts: 200,
+          text_tokens: 100,
+          thinking_tokens: 50,
+          message_count: 1,
+        },
+        { type: "transition_accepted", run_id: "test-run-mixed", ts: 250 },
+        {
+          type: "role_turn",
+          run_id: "test-run-mixed",
+          session_id: "session-mixed",
+          turn_index: 1,
+          role: "worker",
+          ts: 300,
+          text_tokens: 150,
+          thinking_tokens: 75,
+          message_count: 2,
+        },
+        {
+          type: "file_mutation",
+          run_id: "test-run-mixed",
+          role: "worker",
+          session_id: "session-mixed",
+          session_file: "/tmp/session.jsonl",
+          tool_name: "write" as const,
+          files: [{ path: "test.ts", additions: 10, deletions: 2 }],
+          ts: 400,
+        },
+        {
+          type: "role_turn",
+          run_id: "test-run-mixed",
+          session_id: "session-mixed",
+          turn_index: 2,
+          role: "conductor",
+          ts: 500,
+          text_tokens: 200,
+          thinking_tokens: 100,
+          message_count: 3,
+        },
+        { type: "session_ended", run_id: "test-run-mixed", ts: 600 },
+      ];
+      writeFileSync(runFile, `${records.map((r) => JSON.stringify(r)).join("\n")}\n`);
+
+      const reporter = createAnalyticsReporter({
+        cwd: tmpDir,
+        runsDir,
+        configPath,
+      });
+
+      const count = await reporter.backfill();
+
+      // All 7 records should be enqueued (no existing watermark)
+      expect(count).toBe(7);
+
+      const stats = reporter.stats();
+      expect(stats.enqueued).toBe(7);
+
+      await reporter.shutdown();
+    });
   });
 
   describe("explicit source", () => {

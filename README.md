@@ -47,6 +47,56 @@ Consumers should select records where `type === "file_mutation"` and use
 `tool_name` to distinguish `write` from `edit`. These records retain the
 plugin's normal at-least-once backstop and delivery semantics.
 
+## Role-turn telemetry
+
+The plugin forwards `role_turn` records from pi-conductor's `conductor:record` bridge
+without parsing or inspecting the record payload. Only the `type` field is validated
+at the admission boundary.
+
+### Opaque record boundary
+
+The plugin treats every `role_turn` value as an **opaque persisted analytics record**:
+- The admission boundary accepts any non-null object with a string `type` field
+- Payload fields (`text`, `thinking`, etc.) are never parsed, rewritten, or inspected
+- Records are forwarded byte-for-byte unchanged inside envelope `records[]`
+- Record order from a single run is preserved in outgoing envelopes
+
+### Example `role_turn` record shape
+
+```json
+{
+  "type": "role_turn",
+  "run_id": "run-abc",
+  "session_id": "session-123",
+  "role": "worker",
+  "turn_index": 0,
+  "ts": 1735689600000,
+  "text_tokens": 234,
+  "thinking_tokens": 89,
+  "message_count": 3
+}
+```
+
+Consumers should select records where `type === "role_turn"`. These records retain
+the plugin's normal at-least-once backstop and delivery semantics.
+
+## High-volume role-turn streams
+
+The plugin is designed for high-volume unattended role-turn telemetry:
+
+| Aspect | Behavior |
+|--------|----------|
+| **Queue capacity** | 500 pending records (hard cap) |
+| **Overflow handling** | Oldest-record drop with diagnostic callback |
+| **Batching** | Up to 25 records per POST (configurable) |
+| **Flush interval** | 1 second for partial batches (configurable) |
+| **Retry policy** | Exponential backoff (100ms–2000ms, max 2 retries) |
+| **At-least-once** | Watermarks advance only after confirmed delivery |
+
+For high-volume streams, consider tuning `batch.maxRecords` (e.g., 50–100) and
+`batch.flushIntervalMs` (e.g., 500) to reduce per-request overhead while staying
+within endpoint rate limits.
+
 ## Installation
 
 ```bash

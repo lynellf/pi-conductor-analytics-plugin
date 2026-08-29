@@ -20,6 +20,16 @@
  * - `pi.events.on("conductor:record", ...)`: receives only `data`,
  *   no ctx; use `console.warn`.
  *
+ * ## Stale-context discipline
+ *
+ * pi-coding-agent throws from `ctx.ui.*` getters when the runtime is
+ * invalidated by session replacement or reload. The 30 s no-records
+ * timer and the backfill `then/catch` callbacks in this file can fire
+ * after the owning session has been superseded, so they capture a
+ * monotonically increasing `sessionEpoch` token at scheduling time and
+ * compare it to the current epoch before touching `ctx`. Any throw from
+ * `ctx.ui.notify` is also swallowed defensively.
+ *
  * ## Events
  *
  * - `pi.events.on("conductor:record", ...)` – fire-and-forget records
@@ -32,6 +42,7 @@
 import { join } from "node:path";
 import type {
   ExtensionAPI,
+  ExtensionContext,
   SessionShutdownEvent,
   SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
@@ -54,6 +65,43 @@ let backstopDone = false;
 let noRecordWarningTimer: ReturnType<typeof setTimeout> | null = null;
 let latestOverflowDropped = 0;
 let latestOverflowPending = 0;
+
+/**
+ * Monotonic session-generation counter. Bumped on every
+ * `analyticsExtension(pi)` invocation. Captured by every delayed
+ * callback (timer body, `.then`/`.catch`, awaited shutdown). When the
+ * captured value no longer matches the current value the session has
+ * been superseded and any cached `ctx` is stale.
+ */
+let sessionEpoch = 0;
+
+// ─── Helpers ─────────────────────────────────────────────────────────────
+
+type NotifyLevel = "info" | "warning" | "error";
+
+/**
+ * Defensive `ctx.ui.notify` for delayed analytics work.
+ *
+ * Bails out early when the captured epoch no longer matches the current
+ * epoch (session superseded, reloaded, or factory re-invoked). Also
+ * swallows any throw from `ctx.ui.notify` so a stale-context guard
+ * firing inside the SDK cannot surface as an uncaught exception in
+ * the host process. `console.warn` diagnostics remain so the message
+ * is still visible to operators.
+ */
+function notifyCurrentSession(
+  ctx: ExtensionContext | undefined,
+  epoch: number,
+  msg: string,
+  level: NotifyLevel,
+): void {
+  if (epoch !== sessionEpoch || ctx === undefined) return;
+  try {
+    ctx.ui.notify(msg, level);
+  } catch {
+    // Defensive: stale-ctx guard, dialog-capable UI removed, etc.
+  }
+}
 
 // ─── Overflow callback ──────────────────────────────────────────────────
 
@@ -79,6 +127,16 @@ const overflowCallback: OverflowCallback = (
 // ─── Extension factory ──────────────────────────────────────────────────
 
 export default function analyticsExtension(pi: ExtensionAPI): void {
+  // The factory is invoked on initial load and on every reload. Any
+  // pending delayed work from a prior invocation is now stale: clear
+  // the warning timer and bump the epoch so captured `ctx` references
+  // become no-ops.
+  if (noRecordWarningTimer !== null) {
+    clearTimeout(noRecordWarningTimer);
+    noRecordWarningTimer = null;
+  }
+  sessionEpoch++;
+
   const cwd = process.cwd();
   const runsDir = join(cwd, DEFAULT_RUN_BASE_DIR);
 
@@ -117,24 +175,32 @@ export default function analyticsExtension(pi: ExtensionAPI): void {
 
   // ── Warn if no conductor records after session start ─────────────────
   pi.on("session_start", (_event: SessionStartEvent, ctx) => {
-    // Clear any previous warning timer
+    // Clear any previous warning timer from a prior session
     if (noRecordWarningTimer !== null) {
       clearTimeout(noRecordWarningTimer);
     }
 
+    // Capture the epoch at scheduling time. Every callback below uses
+    // this captured value to decide whether the session has been
+    // superseded before touching `ctx`.
+    const capturedEpoch = sessionEpoch;
+
     // Set a timer to warn if no records observed after 30 seconds
     noRecordWarningTimer = setTimeout(() => {
+      if (capturedEpoch !== sessionEpoch) return;
       if (!recordsObserved) {
         const msg =
           "[pi-conductor-analytics-plugin] No conductor records received since session start. Is pi-conductor installed and loaded?";
         console.warn(msg);
-        ctx.ui.notify(msg, "warning");
+        notifyCurrentSession(ctx, capturedEpoch, msg, "warning");
       }
     }, 30_000);
 
     // ── Surface overflow aggregate if any occurred ───────────────────
     if (latestOverflowDropped > 0) {
-      ctx.ui.notify(
+      notifyCurrentSession(
+        ctx,
+        capturedEpoch,
         `[pi-conductor-analytics-plugin] Queue overflow: ${latestOverflowDropped} total dropped, ${latestOverflowPending} pending`,
         "warning",
       );
@@ -151,19 +217,21 @@ export default function analyticsExtension(pi: ExtensionAPI): void {
           if (backfilled > 0) {
             const msg = `[pi-conductor-analytics-plugin] Backfill enqueued ${backfilled} records from disk.`;
             console.warn(msg);
-            ctx.ui.notify(msg, "info");
+            notifyCurrentSession(ctx, capturedEpoch, msg, "info");
           }
         })
         .catch((err: unknown) => {
           const msg = `[pi-conductor-analytics-plugin] Backfill error: ${(err as Error).message}`;
           console.warn(msg);
-          ctx.ui.notify(msg, "warning");
+          notifyCurrentSession(ctx, capturedEpoch, msg, "warning");
         });
     }
   });
 
   // ── Best-effort flush on shutdown ───────────────────────────────────
   pi.on("session_shutdown", async (_event: SessionShutdownEvent, ctx) => {
+    const capturedEpoch = sessionEpoch;
+
     // Cancel warning timer
     if (noRecordWarningTimer !== null) {
       clearTimeout(noRecordWarningTimer);
@@ -171,19 +239,25 @@ export default function analyticsExtension(pi: ExtensionAPI): void {
     }
 
     if (reporter !== undefined) {
-      ctx.ui.notify(
+      notifyCurrentSession(
+        ctx,
+        capturedEpoch,
         "[pi-conductor-analytics-plugin] Shutdown: flushing pending records...",
         "info",
       );
       try {
         await reporter.shutdown();
         const s = reporter.stats();
-        ctx.ui.notify(
+        notifyCurrentSession(
+          ctx,
+          capturedEpoch,
           `[pi-conductor-analytics-plugin] Flush complete. Delivered: ${s.delivered}, Failed: ${s.failed}, Dropped: ${s.dropped}`,
           "info",
         );
       } catch (err) {
-        ctx.ui.notify(
+        notifyCurrentSession(
+          ctx,
+          capturedEpoch,
           `[pi-conductor-analytics-plugin] Flush error: ${(err as Error).message}`,
           "warning",
         );
